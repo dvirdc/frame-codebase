@@ -75,23 +75,23 @@ endfunction
 
 // Check if point is inside polygon using winding number algorithm
 function logic point_inside_polygon(logic [9:0] px, logic [9:0] py);
-    logic inside = 0;
-    logic [7:0] i;
-    logic [7:0] j;
-    
+    // NOTE: 'inside' is a reserved SystemVerilog keyword, so the result is
+    // named 'is_inside' (the original name made this module fail to compile).
+    logic is_inside = 0;
+
     // We only support triangles for now
     if (vertex_count == 3) begin
         logic signed [20:0] e0, e1, e2;
-        
+
         e0 = edge_function(x_projected[0], y_projected[0], x_projected[1], y_projected[1], px, py);
         e1 = edge_function(x_projected[1], y_projected[1], x_projected[2], y_projected[2], px, py);
         e2 = edge_function(x_projected[2], y_projected[2], x_projected[0], y_projected[0], px, py);
-        
-        // Point is inside if all edge functions are positive (or all negative for clockwise)
-        inside = (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
+
+        // Inside if all edge functions share sign (handles either winding).
+        is_inside = (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0);
     end
-    
-    return inside;
+
+    return is_inside;
 endfunction
 
 // Process for state transitions
@@ -115,7 +115,10 @@ always_comb begin
         end
         
         COLLECTING_VERTICES: begin
-            if (current_vertex >= vertex_count && data_valid_in) begin
+            // Once we've stored vertex_count vertices, move on. (The original
+            // also required an extra data_valid_in here, which never arrives
+            // after the final vertex, so the engine hung in COLLECTING.)
+            if (current_vertex >= vertex_count) begin
                 next_state = PROCESS_VERTICES;
             end
         end
@@ -178,36 +181,44 @@ always_ff @(posedge clock_in or negedge reset_n_in) begin
             end
             
             PROCESS_VERTICES: begin
-                // Perspective projection for each vertex
-                // Projected x = focal_length * x / z
-                // Projected y = focal_length * y / z
-                min_x <= 10'hFFF;
-                max_x <= 0;
-                min_y <= 10'hFFF;
-                max_y <= 0;
-                
-                for (int i = 0; i < vertex_count; i++) begin
-                    // Simple perspective projection with z-clipping at 1
-                    logic [9:0] z_safe;
-                    z_safe = (z_vertices[i] == 0) ? 1 : z_vertices[i];
-                    
-                    // Apply perspective transformation
-                    // Using focal_length as the scaling factor
-                    // To simplify calculation, we're just doing a scale by 
-                    // z distance instead of full perspective division
-                    x_projected[i] <= (focal_length_in * x_vertices[i]) / z_safe;
-                    y_projected[i] <= (focal_length_in * y_vertices[i]) / z_safe;
-                    
-                    // Find bounding box (will be updated in next cycle)
-                    if (x_projected[i] < min_x) min_x <= x_projected[i];
-                    if (x_projected[i] > max_x) max_x <= x_projected[i];
-                    if (y_projected[i] < min_y) min_y <= y_projected[i];
-                    if (y_projected[i] > max_y) max_y <= y_projected[i];
+                // Perspective projection (projected = focal_length * coord / z)
+                // plus screen-space bounding box, computed with BLOCKING temps
+                // so the min/max and raster-start settle within this cycle.
+                // (The original used non-blocking assignments that read each
+                // other's stale values, so the bounding box was garbage.)
+                // Triangles only (point_inside_polygon supports vertex_count==3).
+                begin : project_and_bbox
+                    logic [9:0]  z_safe;
+                    logic [19:0] xp_wide, yp_wide;
+                    logic [9:0]  xp, yp;
+                    logic [9:0]  mnx, mxx, mny, mxy;
+
+                    mnx = 10'h3FF; mxx = 10'h000;
+                    mny = 10'h3FF; mxy = 10'h000;
+
+                    for (int i = 0; i < 3; i++) begin
+                        if (i < vertex_count) begin
+                            z_safe  = (z_vertices[i] == 0) ? 10'd1 : z_vertices[i];
+                            xp_wide = (focal_length_in * x_vertices[i]) / z_safe;
+                            yp_wide = (focal_length_in * y_vertices[i]) / z_safe;
+                            xp = xp_wide[9:0];
+                            yp = yp_wide[9:0];
+
+                            x_projected[i] <= xp;
+                            y_projected[i] <= yp;
+
+                            if (xp < mnx) mnx = xp;
+                            if (xp > mxx) mxx = xp;
+                            if (yp < mny) mny = yp;
+                            if (yp > mxy) mxy = yp;
+                        end
+                    end
+
+                    min_x <= mnx; max_x <= mxx;
+                    min_y <= mny; max_y <= mxy;
+                    current_raster_x <= mnx;
+                    current_raster_y <= mny;
                 end
-                
-                // Initialize rasterization coordinates
-                current_raster_x <= min_x;
-                current_raster_y <= min_y;
             end
             
             RASTERIZE: begin

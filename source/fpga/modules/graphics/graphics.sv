@@ -16,6 +16,7 @@
 `include "modules/graphics/display_driver.sv"
 `include "modules/graphics/sprite_engine.sv"
 `include "modules/graphics/polygon_engine.sv"
+`include "modules/graphics/polygon_spi_decoder.sv"
 `endif
 
 module graphics (
@@ -66,13 +67,7 @@ logic sprite_enable_spi_domain;
 logic sprite_data_valid;
 logic sprite_enable;
 
-// Polygon signals
-logic [9:0] polygon_x_vertex_spi_domain;      // 0 - 639
-logic [9:0] polygon_y_vertex_spi_domain;      // 0 - 399
-logic [9:0] polygon_z_vertex_spi_domain;      // Z-coordinate for 3D rendering
-logic [3:0] polygon_color_index_spi_domain;   // 0 - 15
-logic [7:0] polygon_vertex_count_spi_domain;  // Number of vertices
-logic [9:0] polygon_focal_length_spi_domain;  // Focal length for perspective projection
+// Polygon signals (vertex/colour/focal now produced by polygon_spi_decoder)
 logic polygon_data_valid_spi_domain;
 logic polygon_enable_spi_domain;
 logic polygon_data_valid;
@@ -90,10 +85,34 @@ always_comb assign_color_enable_spi_domain  = op_code_in == GRAPHICS_ASSIGN_COLO
 always_comb sprite_data_valid_spi_domain    = op_code_in == GRAPHICS_DRAW_SPRITE & operand_valid_in & operand_count_in > 7;
 always_comb sprite_enable_spi_domain        = operand_count_in == 8;
 always_comb sprite_enable                   = sprite_enable_spi_domain;
-// Draw polygon
-always_comb polygon_data_valid_spi_domain   = op_code_in == GRAPHICS_DRAW_POLYGON & operand_valid_in & operand_count_in > 3;
-always_comb polygon_enable_spi_domain       = op_code_in == GRAPHICS_DRAW_POLYGON & operand_valid_in & operand_count_in >= (polygon_vertex_count_spi_domain * 3 + 3);
-always_comb polygon_enable                  = polygon_enable_spi_domain;
+// Draw polygon: decode the SPI operand byte-stream into clean engine inputs.
+// (Replaces the original per-byte parsing, which pulsed data_valid once per
+// byte and used a wrong enable threshold, so the engine got garbage vertices.)
+logic [7:0] polygon_vertex_count_dec;
+logic [3:0] polygon_color_index_dec;
+logic [9:0] polygon_focal_length_dec;
+logic [9:0] polygon_x_vertex_dec, polygon_y_vertex_dec, polygon_z_vertex_dec;
+logic       polygon_enable_dec, polygon_data_valid_dec;
+
+polygon_spi_decoder #(.OPCODE(GRAPHICS_DRAW_POLYGON)) polygon_decoder (
+    .spi_clock_in     (spi_clock_in),
+    .op_code_in       (op_code_in),
+    .operand_in       (operand_in),
+    .operand_valid_in (operand_valid_in),
+    .operand_count_in (operand_count_in),
+    .vertex_count_out (polygon_vertex_count_dec),
+    .color_index_out  (polygon_color_index_dec),
+    .focal_length_out (polygon_focal_length_dec),
+    .x_vertex_out     (polygon_x_vertex_dec),
+    .y_vertex_out     (polygon_y_vertex_dec),
+    .z_vertex_out     (polygon_z_vertex_dec),
+    .enable_out       (polygon_enable_dec),
+    .data_valid_out   (polygon_data_valid_dec)
+);
+
+always_comb polygon_data_valid_spi_domain   = polygon_data_valid_dec;
+always_comb polygon_enable_spi_domain       = polygon_enable_dec;
+always_comb polygon_enable                  = polygon_enable_dec;
 // Switch buffer
 always_comb switch_buffer_spi_domain        = op_code_in == GRAPHICS_BUFFER_SHOW & op_code_valid_in;
 
@@ -127,31 +146,8 @@ always_ff @(negedge spi_clock_in) begin
                 endcase
             end
         end
-        
-        // Draw polygon
-        GRAPHICS_DRAW_POLYGON: begin
-            if (operand_valid_in) begin
-                case (operand_count_in)
-                    0: polygon_vertex_count_spi_domain <= operand_in; // Number of vertices
-                    1: polygon_color_index_spi_domain <= operand_in[3:0]; // Color index
-                    2: polygon_focal_length_spi_domain[9:8] <= operand_in[1:0]; // Focal length upper bits
-                    3: polygon_focal_length_spi_domain[7:0] <= operand_in; // Focal length lower bits
-                    default: begin
-                        // Vertex coordinates are stored in sequence: x1, y1, z1, x2, y2, z2...
-                        if (operand_count_in >= 4) begin
-                            case ((operand_count_in - 4) % 6)
-                                0: polygon_x_vertex_spi_domain[9:8] <= operand_in[1:0]; // X coordinate upper bits
-                                1: polygon_x_vertex_spi_domain[7:0] <= operand_in; // X coordinate lower bits
-                                2: polygon_y_vertex_spi_domain[9:8] <= operand_in[1:0]; // Y coordinate upper bits
-                                3: polygon_y_vertex_spi_domain[7:0] <= operand_in; // Y coordinate lower bits
-                                4: polygon_z_vertex_spi_domain[9:8] <= operand_in[1:0]; // Z coordinate upper bits
-                                5: polygon_z_vertex_spi_domain[7:0] <= operand_in; // Z coordinate lower bits
-                            endcase
-                        end
-                    end
-                endcase
-            end
-        end
+
+        // Draw polygon: byte parsing now lives in polygon_spi_decoder.
     endcase
 end
 
@@ -210,8 +206,8 @@ logic pixel_write_enable_vector_to_mux_wire = 0; // TODO wire this up
 logic [17:0] pixel_write_address_vector_to_mux_wire;
 logic [3:0] pixel_write_data_vector_to_mux_wire;
 
-// Polygon engine outputs
-logic pixel_write_enable_polygon_to_mux_wire = 0; // Will be wired up when polygon engine is implemented
+// Polygon engine outputs (driven by the polygon_engine instance below)
+logic pixel_write_enable_polygon_to_mux_wire;
 logic [17:0] pixel_write_address_polygon_to_mux_wire;
 logic [3:0] pixel_write_data_polygon_to_mux_wire;
 
@@ -270,13 +266,13 @@ polygon_engine polygon_engine (
     .reset_n_in(display_reset_n_in),
     .enable_in(polygon_enable),
 
-    .vertex_count_in(polygon_vertex_count_spi_domain),
-    .color_index_in(polygon_color_index_spi_domain),
-    .focal_length_in(polygon_focal_length_spi_domain),
-    
-    .x_vertex_in(polygon_x_vertex_spi_domain),
-    .y_vertex_in(polygon_y_vertex_spi_domain),
-    .z_vertex_in(polygon_z_vertex_spi_domain),
+    .vertex_count_in(polygon_vertex_count_dec),
+    .color_index_in(polygon_color_index_dec),
+    .focal_length_in(polygon_focal_length_dec),
+
+    .x_vertex_in(polygon_x_vertex_dec),
+    .y_vertex_in(polygon_y_vertex_dec),
+    .z_vertex_in(polygon_z_vertex_dec),
     .data_valid_in(polygon_data_valid),
     
     .pixel_write_enable_out(pixel_write_enable_polygon_to_mux_wire),
