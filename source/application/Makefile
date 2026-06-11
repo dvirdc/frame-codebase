@@ -48,6 +48,9 @@ C_FILES += \
 	lua_libraries/system.c \
 	lua_libraries/time.c \
 	lua_libraries/version.c \
+	lua_libraries/face/face_detect.c \
+	lua_libraries/face/face_detect_lua.c \
+	lua_libraries/face/tjpgd.c \
 	../error_logging.c \
 	../i2c.c \
 	../startup.c \
@@ -104,7 +107,9 @@ FLAGS += \
 	-I.. \
 	-I../fpga \
 	-Ilua_libraries \
+	-Ilua_libraries/face \
 	-Ilua_libraries/graphical_assets \
+	-DFD_MAX_DIM=128 \
 	-I$(LIBRARIES)/cmsis/CMSIS/Core/Include \
 	-I$(LIBRARIES)/littlefs \
 	-I$(LIBRARIES)/lua \
